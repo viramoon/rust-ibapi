@@ -65,6 +65,10 @@ pub enum Error {
     #[error("ConnectionFailed")]
     ConnectionFailed,
 
+    /// The gateway explicitly reported that its API is writable.
+    #[error("IB_API_NOT_READ_ONLY")]
+    WritableApi,
+
     /// TWS/Gateway accepted the TCP connection but closed before completing
     /// the handshake — typically a host allow-list mismatch on the gateway.
     /// Payload carries the underlying diagnostic.
@@ -102,6 +106,10 @@ pub enum Error {
     #[error("UnexpectedEndOfStream")]
     UnexpectedEndOfStream,
 
+    /// The response buffer overwrote messages before a complete request could consume them.
+    #[error("response buffer skipped {0} messages")]
+    ResponseLagged(u64),
+
     /// An IB notice frame (TWS error/warning/system message) received in
     /// response to a request. Carries the full typed [`Notice`] — code,
     /// message, optional timestamp, and advanced-order-reject JSON.
@@ -116,6 +124,10 @@ pub enum Error {
     /// Attempted to create a duplicate subscription.
     #[error("AlreadySubscribed")]
     AlreadySubscribed,
+
+    /// An ordered subscription could not read all its queued messages.
+    #[error("ordered subscription lost {0} messages")]
+    SubscriptionLagged(u64),
 
     /// Wraps errors parsing historical data parameters.
     #[error("HistoricalParseError: {0}")]
@@ -250,6 +262,7 @@ impl Clone for Error {
             Error::Simple(s) => Error::Simple(s.clone()),
             Error::InvalidArgument(s) => Error::InvalidArgument(s.clone()),
             Error::ConnectionFailed => Error::ConnectionFailed,
+            Error::WritableApi => Error::WritableApi,
             Error::ConnectionRejected(s) => Error::ConnectionRejected(s.clone()),
             Error::UnsupportedTimeZone(s) => Error::UnsupportedTimeZone(s.clone()),
             Error::ConnectionReset => Error::ConnectionReset,
@@ -258,8 +271,10 @@ impl Clone for Error {
             Error::EndOfStream => Error::EndOfStream,
             Error::UnexpectedResponse(m) => Error::UnexpectedResponse(m.clone()),
             Error::UnexpectedEndOfStream => Error::UnexpectedEndOfStream,
+            Error::ResponseLagged(skipped) => Error::ResponseLagged(*skipped),
             Error::Notice(n) => Error::Notice(n.clone()),
             Error::AlreadySubscribed => Error::AlreadySubscribed,
+            Error::SubscriptionLagged(count) => Error::SubscriptionLagged(*count),
             Error::HistoricalParseError(e) => Error::HistoricalParseError(e.clone()),
             Error::ProtobufDecode(e) => Error::ProtobufDecode(e.clone()),
         }

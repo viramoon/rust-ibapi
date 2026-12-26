@@ -2,6 +2,7 @@ use super::*;
 use crate::common::test_utils::helpers::{assert_request, proto_response, request_message_count, TEST_REQ_ID_FIRST};
 use crate::contracts::tick_types::TickType;
 use crate::contracts::{ComboLeg, Contract, Currency, DeltaNeutralContract, Exchange, LegAction, SecurityType, Symbol};
+use crate::market_data::realtime::MarketDepths;
 use crate::market_data::{IgnoreSize, SmartDepth};
 use crate::messages::IncomingMessages;
 use crate::server_versions;

@@ -3,6 +3,9 @@
 mod io;
 pub(crate) use io::{AsyncStream, AsyncTcpSocket};
 
+#[cfg(feature = "test-support")]
+pub mod market_replay;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,10 +13,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use log::{debug, error, info, warn};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 use tokio::task;
-use tokio::time::Duration;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 use crate::connection::r#async::AsyncConnection;
 use crate::messages::{shared_channel_configuration, IncomingMessages, Notice, OutgoingMessages, ResponseMessage};
@@ -63,6 +65,10 @@ pub trait AsyncMessageBus: Send + Sync {
     fn request_shutdown_sync(&self);
 
     fn is_connected(&self) -> bool;
+
+    fn writable_api_detected(&self) -> bool {
+        false
+    }
 }
 
 /// Internal subscription for async implementation.
@@ -139,13 +145,23 @@ impl AsyncInternalSubscription {
 
     pub async fn next(&mut self) -> Option<Result<ResponseMessage, Error>> {
         loop {
+            match self.next_complete().await? {
+                Err(Error::ResponseLagged(_)) => continue,
+                result => return Some(result),
+            }
+        }
+    }
+
+    /// Read a finite response without silently skipping lost callbacks.
+    pub(crate) async fn next_complete(&mut self) -> Option<Result<ResponseMessage, Error>> {
+        loop {
             match self.stream.next().await? {
                 Ok(item) => {
                     if let Some(legacy) = item.into_legacy() {
                         return Some(legacy);
                     }
                 }
-                Err(_lagged) => continue,
+                Err(BroadcastStreamRecvError::Lagged(skipped)) => return Some(Err(Error::ResponseLagged(skipped))),
             }
         }
     }
@@ -216,20 +232,17 @@ pub struct AsyncTcpMessageBus<S: AsyncStream = AsyncTcpSocket> {
     /// Channel for cleanup signals
     cleanup_sender: mpsc::UnboundedSender<CleanupSignal>,
     /// Handle to the message processing task
-    process_task: Arc<RwLock<Option<task::JoinHandle<()>>>>,
-    /// Shutdown flag
-    shutdown_requested: Arc<AtomicBool>,
-    /// Notification to wake the message loop on shutdown
-    shutdown_notify: Arc<Notify>,
+    process_task: Mutex<Option<task::JoinHandle<()>>>,
+    /// Latched shutdown signal for the entire message loop, including reconnect.
+    shutdown_requested: watch::Sender<bool>,
     connected: Arc<AtomicBool>,
+    writable_api_detected: AtomicBool,
 }
 
 impl<S: AsyncStream> Drop for AsyncTcpMessageBus<S> {
     fn drop(&mut self) {
         debug!("dropping async tcp message bus");
-        // Set the shutdown flag and notify the message loop to exit
-        self.shutdown_requested.store(true, Ordering::Relaxed);
-        self.shutdown_notify.notify_waiters();
+        self.request_shutdown_sync();
     }
 }
 
@@ -261,10 +274,10 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
             execution_channels: Arc::new(RwLock::new(HashMap::new())),
             order_update_stream: Arc::new(RwLock::new(None)),
             cleanup_sender,
-            process_task: Arc::new(RwLock::new(None)),
-            shutdown_requested: Arc::new(AtomicBool::new(false)),
-            shutdown_notify: Arc::new(Notify::new()),
+            process_task: Mutex::new(None),
+            shutdown_requested: watch::Sender::new(false),
             connected: Arc::new(AtomicBool::new(true)),
+            writable_api_detected: AtomicBool::new(false),
         };
 
         // Start cleanup task
@@ -304,73 +317,74 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
     }
 
     /// Start processing messages from TWS
-    pub fn process_messages(self: Arc<Self>, _server_version: i32, _reconnect_delay: Duration) -> Result<(), Error> {
+    pub fn process_messages(self: Arc<Self>, auto_reconnect: bool) -> Result<(), Error> {
+        // Publish the handle before returning the client. An immediate disconnect
+        // must be able to join the task even before its first poll.
+        let mut process_task = self.process_task.try_lock().map_err(|_| Error::Shutdown)?;
+        if *self.shutdown_requested.borrow() {
+            return Err(Error::Shutdown);
+        }
+        if process_task.is_some() {
+            return Err(Error::InvalidArgument("message processing already started".into()));
+        }
         let message_bus = self.clone();
-        let shutdown_notify = self.shutdown_notify.clone();
+        let mut shutdown = self.shutdown_requested.subscribe();
+        *process_task = Some(task::spawn(async move {
+            // Shutdown permanently discards this session, so it can interrupt
+            // a frame read as well as reconnect backoff, dial, or handshake.
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|requested| *requested) => {
+                    debug!("Shutdown requested, stopping message processing");
+                }
+                _ = message_bus.dispatch_messages(auto_reconnect) => {}
+            }
+            message_bus.request_shutdown_sync();
+            message_bus.finish_shutdown().await;
+        }));
 
-        let handle = task::spawn(async move {
-            loop {
-                // Use select with shutdown notification instead of a polling sleep.
-                // This prevents cancelling read_and_route_message mid-read, which
-                // would corrupt the TCP stream (read_exact is not cancellation-safe).
-                tokio::select! {
-                    _ = shutdown_notify.notified() => {
-                        debug!("Shutdown notification received, stopping message processing");
-                        break;
-                    }
-                    result = message_bus.read_and_route_message() => {
-                        use crate::client::error_handler::{is_connection_error, is_timeout_error};
+        Ok(())
+    }
 
-                        match result {
-                            Ok(_) => continue,
-                            Err(ref err) if is_timeout_error(err) => {
-                                if message_bus.shutdown_requested.load(Ordering::Relaxed) {
-                                    debug!("dispatcher task exiting");
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(ref err) if is_connection_error(err) => {
-                                error!("Connection error detected, attempting to reconnect: {err:?}");
-                                message_bus.connected.store(false, Ordering::Relaxed);
+    async fn dispatch_messages(&self, auto_reconnect: bool) {
+        use crate::client::error_handler::{is_connection_error, is_timeout_error};
 
-                                match message_bus.connection.reconnect().await {
-                                    Ok(_) => {
-                                        info!("Successfully reconnected to TWS/Gateway");
-                                        message_bus.connected.store(true, Ordering::Relaxed);
-                                        message_bus.reset_channels().await;
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to reconnect to TWS/Gateway: {e:?}");
-                                        message_bus.request_shutdown().await;
-                                        break;
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(Error::Shutdown) => {
-                                error!("Received shutdown signal, stopping message processing.");
-                                break;
-                            }
-                            Err(err) => {
-                                error!("Error processing message (shutting down): {err:?}");
-                                message_bus.request_shutdown().await;
-                                break;
-                            }
+        loop {
+            match self.read_and_route_message().await {
+                Ok(()) => {}
+                Err(err) if is_timeout_error(&err) => {}
+                Err(err) if auto_reconnect && is_connection_error(&err) => {
+                    error!("Connection error detected, attempting to reconnect: {err:?}");
+                    self.connected.store(false, Ordering::Relaxed);
+
+                    match self.connection.reconnect().await {
+                        Ok(()) => {
+                            info!("Successfully reconnected to TWS/Gateway");
+                            self.connected.store(true, Ordering::Relaxed);
+                            self.reset_channels().await;
+                        }
+                        Err(err) => {
+                            error!("Failed to reconnect to TWS/Gateway: {err:?}");
+                            break;
                         }
                     }
                 }
+                Err(Error::Shutdown) => break,
+                Err(Error::WritableApi) => {
+                    self.writable_api_detected.store(true, Ordering::Release);
+                    error!("{}", Error::WritableApi);
+                    break;
+                }
+                Err(_) if self.connection.session_policy.private => {
+                    error!("IB private session transport failed");
+                    break;
+                }
+                Err(err) => {
+                    error!("Error processing message (shutting down): {err:?}");
+                    break;
+                }
             }
-        });
-
-        // Store the task handle
-        let process_task = self.process_task.clone();
-        tokio::spawn(async move {
-            let mut task_guard = process_task.write().await;
-            *task_guard = Some(handle);
-        });
-
-        Ok(())
+        }
     }
 
     /// Read a message and route it to the appropriate channel
@@ -384,11 +398,7 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
             RoutingDecision::ByMessageType(message_type) => self.route_to_shared_channel(message_type, message).await,
             RoutingDecision::SharedMessage(message_type) => self.route_to_shared_channel(message_type, message).await,
             RoutingDecision::Error(payload) => self.route_error_message(message, payload).await,
-            RoutingDecision::Shutdown => {
-                debug!("Received shutdown message, calling request_shutdown");
-                self.request_shutdown().await;
-                Err(Error::Shutdown)
-            }
+            RoutingDecision::Shutdown => Err(Error::Shutdown),
         }
     }
 
@@ -426,17 +436,10 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         }
     }
 
-    /// Notify all waiting subscriptions about shutdown
-    async fn request_shutdown(&self) {
-        debug!("shutdown requested");
-
-        // Set the shutdown flag and mark as disconnected
-        self.connected.store(false, Ordering::Relaxed);
-        self.shutdown_requested.store(true, Ordering::Relaxed);
-        self.shutdown_notify.notify_waiters();
-
-        // Clear all channels - dropping the senders will close the channels
-        // and cause all receivers to get RecvError::Closed
+    /// Drop the senders so that outstanding subscriptions terminate.
+    async fn finish_shutdown(&self) {
+        // Release the socket even while old subscription handles still own the bus.
+        self.connection.socket.close().await;
         {
             let mut channels = self.request_channels.write().await;
             channels.clear();
@@ -444,6 +447,11 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
 
         {
             let mut channels = self.order_channels.write().await;
+            channels.clear();
+        }
+
+        {
+            let mut channels = self.execution_channels.write().await;
             channels.clear();
         }
 
@@ -465,6 +473,16 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
 
     /// Route error message using routing decision
     async fn route_error_message(&self, message: ResponseMessage, payload: DecodedError) -> Result<(), Error> {
+        if self
+            .connection
+            .session_policy
+            .terminal_notice
+            .is_some_and(|matches| matches(payload.error_code))
+        {
+            let notice = Notice::from(payload);
+            let _ = self.connection.notice_sender.send(notice);
+            return Err(Error::Shutdown);
+        }
         let sent_to_update_stream = self.send_order_update(&message).await;
         let request_id = payload.request_id;
         let is_warning = is_warning_error(payload.error_code);
@@ -681,13 +699,10 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
             channels.insert(request_id, sender);
         }
 
-        self.connection.write_message(&message).await?;
-
-        Ok(AsyncInternalSubscription::with_cleanup(
-            receiver,
-            self.cleanup_sender.clone(),
-            CleanupSignal::Request(request_id),
-        ))
+        // Own registration before the write can fail or its future can be dropped.
+        let subscription = AsyncInternalSubscription::with_cleanup(receiver, self.cleanup_sender.clone(), CleanupSignal::Request(request_id));
+        self.send_message(message).await?;
+        Ok(subscription)
     }
 
     async fn send_order_request(&self, order_id: i32, message: Vec<u8>) -> Result<AsyncInternalSubscription, Error> {
@@ -698,7 +713,7 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
             channels.insert(order_id, sender);
         }
 
-        self.connection.write_message(&message).await?;
+        self.send_message(message).await?;
 
         Ok(AsyncInternalSubscription::with_cleanup(
             receiver,
@@ -720,7 +735,7 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
             }
         };
 
-        self.connection.write_message(&message).await?;
+        self.send_message(message).await?;
 
         Ok(AsyncInternalSubscription::with_cleanup(
             receiver,
@@ -730,11 +745,16 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
     }
 
     async fn send_message(&self, message: Vec<u8>) -> Result<(), Error> {
-        self.connection.write_message(&message).await
+        let mut shutdown = self.shutdown_requested.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|requested| *requested) => Err(Error::Shutdown),
+            result = self.connection.write_message(&message) => result,
+        }
     }
 
     async fn cancel_subscription(&self, request_id: i32, message: Vec<u8>) -> Result<(), Error> {
-        self.connection.write_message(&message).await?;
+        self.send_message(message).await?;
 
         // Single write lock: the previous version held a read guard while
         // awaiting the write upgrade and self-deadlocked on the same task.
@@ -748,7 +768,7 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
     }
 
     async fn cancel_order_subscription(&self, order_id: i32, message: Vec<u8>) -> Result<(), Error> {
-        self.connection.write_message(&message).await?;
+        self.send_message(message).await?;
 
         let mut channels = self.order_channels.write().await;
         if let Some(sender) = channels.get(&order_id) {
@@ -783,34 +803,34 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
 
     async fn ensure_shutdown(&self) {
         debug!("ensure_shutdown called");
+        self.request_shutdown_sync();
 
-        // Request shutdown
-        self.request_shutdown().await;
-
-        // Wait for the processing task to finish
-        let task_handle = {
-            let mut task_guard = self.process_task.write().await;
-            task_guard.take()
-        };
-
-        if let Some(handle) = task_handle {
-            debug!("Waiting for processing task to finish");
-            if let Err(e) = handle.await {
-                warn!("Error joining processing task: {e}");
+        let mut process_task = self.process_task.lock().await;
+        if let Some(handle) = process_task.as_mut() {
+            // Keep the handle registered while joining. Another close can still
+            // wait for the driver if this caller abandons its close future.
+            let result = handle.await;
+            *process_task = None;
+            match result {
+                Ok(()) => return,
+                Err(err) => warn!("Error joining processing task: {err}"),
             }
-            debug!("Processing task finished");
         }
+        self.finish_shutdown().await;
     }
 
     fn request_shutdown_sync(&self) {
         debug!("sync shutdown requested");
         self.connected.store(false, Ordering::Relaxed);
-        self.shutdown_requested.store(true, Ordering::Relaxed);
-        self.shutdown_notify.notify_waiters();
+        self.shutdown_requested.send_replace(true);
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed) && !self.shutdown_requested.load(Ordering::Relaxed)
+        self.connected.load(Ordering::Relaxed) && !*self.shutdown_requested.borrow()
+    }
+
+    fn writable_api_detected(&self) -> bool {
+        self.writable_api_detected.load(Ordering::Acquire)
     }
 }
 

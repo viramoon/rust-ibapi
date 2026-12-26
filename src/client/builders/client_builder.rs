@@ -240,7 +240,7 @@ pub mod async_impl {
 
     use super::BuilderState;
     use crate::client::r#async::Client;
-    use crate::connection::common::StartupMessage;
+    use crate::connection::{common::StartupMessage, r#async::SessionPolicy};
     use crate::errors::Error;
     use crate::messages::Notice;
     use crate::subscriptions::notice_stream::async_impl::NoticeStream;
@@ -249,13 +249,16 @@ pub mod async_impl {
     /// Builder for an async [`Client`]. Acquire via
     /// [`Client::builder`](crate::Client::builder).
     ///
-    /// Configurators (`address`, `client_id`, `tcp_no_delay`, `startup_callback`)
+    /// Configurators (`address`, `client_id`, `tcp_no_delay`, `auto_reconnect`, `startup_callback`)
     /// chain on `self`. Terminate with [`connect`](Self::connect) or
     /// [`connect_with_notice_stream`](Self::connect_with_notice_stream).
     #[derive(Default)]
     #[must_use = "ClientBuilder does nothing until you call connect() or connect_with_notice_stream()"]
     pub struct ClientBuilder {
         state: BuilderState,
+        disable_auto_reconnect: bool,
+        pub(crate) terminal_notice: Option<fn(i32) -> bool>,
+        pub(crate) private_session: bool,
     }
 
     impl ClientBuilder {
@@ -384,9 +387,47 @@ pub mod async_impl {
             Ok((client, stream))
         }
 
+        /// Enable SDK replacement of a lost connection. Enabled by default.
+        /// Disable this to let the caller validate each newly opened connection.
+        pub fn auto_reconnect(mut self, enabled: bool) -> Self {
+            self.disable_auto_reconnect = !enabled;
+            self
+        }
+
+        pub(crate) fn auto_reconnect_enabled(&self) -> bool {
+            !self.disable_auto_reconnect
+        }
+
+        /// End this connection on matching IB notice codes, including during
+        /// handshake and on requests whose response decoder skips warnings.
+        pub fn disconnect_on_notice(mut self, matches: fn(i32) -> bool) -> Self {
+            self.terminal_notice = Some(matches);
+            self
+        }
+
+        /// Restrict the transport to the finance market-data request set,
+        /// suppress wire recording and reject explicitly writable gateways.
+        pub fn protect_private_session(mut self) -> Self {
+            self.private_session = true;
+            self
+        }
+
         async fn connect_with_sender(self, sender: broadcast::Sender<Notice>) -> Result<Client, Error> {
+            let auto_reconnect = self.auto_reconnect_enabled();
             let pieces = self.state.validate()?;
-            Client::connect_with_pieces(&pieces.address, pieces.client_id, pieces.tcp_no_delay, pieces.startup_callback, sender).await
+            Client::connect_with_pieces(
+                &pieces.address,
+                pieces.client_id,
+                pieces.tcp_no_delay,
+                auto_reconnect,
+                SessionPolicy {
+                    terminal_notice: self.terminal_notice,
+                    private: self.private_session,
+                },
+                if self.private_session { None } else { pieces.startup_callback },
+                sender,
+            )
+            .await
         }
     }
 }

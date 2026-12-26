@@ -1,7 +1,6 @@
 //! Asynchronous client implementation
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use log::debug;
 use time::OffsetDateTime;
@@ -104,23 +103,23 @@ impl Client {
         address: &str,
         client_id: i32,
         tcp_no_delay: bool,
+        auto_reconnect: bool,
+        session_policy: crate::connection::r#async::SessionPolicy,
         startup_callback: Option<Arc<dyn Fn(StartupMessage) + Send + Sync>>,
         notice_sender: broadcast::Sender<Notice>,
     ) -> Result<Client, Error> {
-        let connection = AsyncConnection::with_pieces(address, client_id, tcp_no_delay, startup_callback, notice_sender).await?;
+        let connection = AsyncConnection::with_pieces(address, client_id, tcp_no_delay, session_policy, startup_callback, notice_sender).await?;
         let connection_metadata = connection.connection_metadata().await;
 
         let message_bus = Arc::new(AsyncTcpMessageBus::new(connection)?);
 
         // Start background task to read messages from TWS
-        message_bus
-            .clone()
-            .process_messages(connection_metadata.server_version, Duration::from_secs(1))?;
+        message_bus.clone().process_messages(auto_reconnect)?;
 
         Client::new(connection_metadata, message_bus)
     }
 
-    fn new(connection_metadata: ConnectionMetadata, message_bus: Arc<dyn AsyncMessageBus>) -> Result<Client, Error> {
+    pub(crate) fn new(connection_metadata: ConnectionMetadata, message_bus: Arc<dyn AsyncMessageBus>) -> Result<Client, Error> {
         let client = Client {
             server_version: connection_metadata.server_version,
             connection_time: connection_metadata.connection_time,
@@ -176,6 +175,11 @@ impl Client {
     /// ```
     pub fn is_connected(&self) -> bool {
         self.message_bus.is_connected()
+    }
+
+    /// Whether a configuration response explicitly reported a writable API.
+    pub fn writable_api_detected(&self) -> bool {
+        self.message_bus.writable_api_detected()
     }
 
     /// Cleanly shuts down the message bus.

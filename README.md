@@ -4,7 +4,7 @@
 [![Documentation](https://img.shields.io/badge/Documentation-green.svg)](https://docs.rs/ibapi/latest/ibapi/)
 [![Coverage Status](https://coveralls.io/repos/github/wboayue/rust-ibapi/badge.png?branch=main)](https://coveralls.io/github/wboayue/rust-ibapi?branch=main)
 
-> **Branch notice:** The `main` branch is the **v3.0** release line. For v2.x maintenance and bug fixes, see the [`v2-stable`](https://github.com/wboayue/rust-ibapi/tree/v2-stable) branch.
+> **Fertile maintenance branch** · This branch carries the [Finance market data changes](docs/finance.md) on top of upstream v3.2.0. Finance pins an exact Git commit. The crates.io release and the default branch have separate histories.
 
 ## What's new in 3.0
 

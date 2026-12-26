@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use log::{error, warn};
 use time::OffsetDateTime;
 
@@ -12,7 +12,7 @@ use crate::client::ClientRequestBuilders;
 use crate::contracts::Contract;
 use crate::messages::IncomingMessages;
 use crate::protocol::{check_version, Features};
-use crate::subscriptions::common::SubscriptionItem;
+use crate::subscriptions::common::{RoutedItem, SubscriptionItem};
 use crate::subscriptions::r#async::Subscription;
 use crate::transport::{AsyncInternalSubscription, AsyncMessageBus};
 use crate::{Client, Error, MAX_RETRIES};
@@ -25,6 +25,58 @@ use crate::market_data::TradingHours;
 // === Public API Functions ===
 
 impl Client {
+    /// One finite RTH TRADES page. Enforce the end marker and cancel the
+    /// original request ID on timeout before the caller reuses its capacity.
+    pub async fn trade_minute_snapshot(
+        &self,
+        contract: &Contract,
+        end: OffsetDateTime,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<super::ExactHistoricalBar>, Error> {
+        common::validate_historical_data(self.server_version(), contract, Some(end), Some(WhatToShow::Trades))?;
+        let builder = self.request();
+        let id = builder.request_id();
+        let request = encoders::encode_request_historical_data(
+            id,
+            contract,
+            Some(end),
+            Duration::days(1),
+            BarSize::Min,
+            Some(WhatToShow::Trades),
+            TradingHours::Regular.use_rth(),
+            false,
+            &[],
+        )?;
+        let mut subscription = builder.send_raw(request).await?;
+        let receive = async {
+            let message = subscription.next_complete().await.ok_or(Error::ConnectionReset)??;
+            match message.message_type() {
+                IncomingMessages::HistoricalData => {}
+                IncomingMessages::Error => return Err(Error::from(message)),
+                _ => return Err(Error::unexpected_response(&message)),
+            }
+            let finish = subscription.next_complete().await.ok_or(Error::ConnectionReset)??;
+            match finish.message_type() {
+                IncomingMessages::HistoricalDataEnd => {}
+                IncomingMessages::Error => return Err(Error::from(finish)),
+                _ => return Err(Error::unexpected_response(&finish)),
+            }
+            let (from, to) = decoders::decode_historical_data_end(&finish)?;
+            if from == OffsetDateTime::UNIX_EPOCH || to == OffsetDateTime::UNIX_EPOCH || to < from {
+                return Err(Error::parse_field("HistoricalDataEnd", "invalid page boundary"));
+            }
+            decoders::decode_exact_historical_bars(&message)
+        };
+        match tokio::time::timeout(deadline, receive).await {
+            Ok(response) => response,
+            Err(_) => {
+                let cancel = encoders::encode_cancel_historical_data(id)?;
+                self.send_message(cancel).await.map_err(|_| Error::ConnectionReset)?;
+                Err(Error::Io(std::io::ErrorKind::TimedOut.into()))
+            }
+        }
+    }
+
     /// Returns the timestamp of earliest available historical data for a contract and data type.
     ///
     /// # Arguments
@@ -455,6 +507,33 @@ impl<T: TickDecoder<T> + Send> TickSubscription<T> {
             message_bus,
             cancelled: AtomicBool::new(false),
         }
+    }
+
+    // The legacy stream treats a missing end marker and lag as exhaustion.
+    // Finite page evidence requires a contiguous response with an explicit end.
+    pub(super) async fn collect_completed(mut self) -> Result<(i32, Vec<T>), Error> {
+        let mut rows = Vec::new();
+        while let Some(item) = self.messages.stream.next().await {
+            let routed = item.map_err(|lag| match lag {
+                tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped) => Error::ResponseLagged(skipped),
+            })?;
+            if matches!(&routed, RoutedItem::Response(message) if message.message_type() != T::MESSAGE_TYPE) {
+                return Err(Error::UnexpectedEndOfStream);
+            }
+            match classify::<T>(routed) {
+                TickAction::Batch(mut ticks, done) => {
+                    rows.append(&mut ticks);
+                    if done {
+                        self.done = true;
+                        return Ok((self.request_id, rows));
+                    }
+                }
+                TickAction::Notice(notice) => return Err(Error::Notice(notice)),
+                TickAction::Error(error) => return Err(error),
+                TickAction::Skip | TickAction::EndOfStream => return Err(Error::UnexpectedEndOfStream),
+            }
+        }
+        Err(Error::UnexpectedEndOfStream)
     }
 
     /// Cancel the historical-ticks request. Safe to call after completion (no-op).
