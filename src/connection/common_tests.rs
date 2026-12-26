@@ -517,7 +517,7 @@ fn test_parse_raw_message_protobuf() {
     let mut data = msg_id.to_be_bytes().to_vec();
     data.extend_from_slice(&payload);
 
-    let (message, trace_str) = parse_raw_message(&data);
+    let (message, trace_str) = parse_raw_message(&data, true).expect("valid frame");
     assert!(message.raw_bytes().is_some(), "protobuf framing must populate raw_bytes");
     assert_eq!(message.message_type(), IncomingMessages::OpenOrder);
     assert_eq!(message.raw_bytes(), Some(payload.as_slice()));
@@ -532,7 +532,7 @@ fn test_parse_raw_message_binary_id_text_payload() {
     let mut data = msg_id.to_be_bytes().to_vec();
     data.extend_from_slice(text_payload);
 
-    let (message, trace_str) = parse_raw_message(&data);
+    let (message, trace_str) = parse_raw_message(&data, true).expect("valid frame");
     assert!(message.raw_bytes().is_none(), "text framing must leave raw_bytes empty");
     assert_eq!(message.message_type(), IncomingMessages::NextValidId);
     assert_eq!(message.fields[1], "1"); // version field
@@ -966,4 +966,28 @@ fn test_dispatch_unsolicited_unknown_no_callback_still_notices() {
     let notice = sink.last().expect("notice sink should receive unknown-frame notice");
     assert_eq!(notice.code, HANDSHAKE_UNKNOWN_FRAME_CODE);
     assert!(notice.is_handshake_synthetic());
+}
+
+#[test]
+fn truncated_message_headers_are_rejected() {
+    for len in 0..4 {
+        assert!(parse_raw_message(&[0; 4][..len], false).is_err());
+    }
+}
+
+#[test]
+fn private_frames_are_decoded_without_recording_the_payload() {
+    let mut data = 9_i32.to_be_bytes().to_vec();
+    data.extend_from_slice(b"1\x00123456\x00");
+    let (message, trace) = parse_raw_message(&data, false).unwrap();
+    assert_eq!(message.peek_int(2).unwrap(), 123456);
+    assert!(trace.is_none());
+    assert!(!format!("{message:?}").contains("123456"));
+
+    let mut proto = (crate::messages::PROTOBUF_MSG_ID + 5).to_be_bytes().to_vec();
+    proto.extend_from_slice(&[0x08, 0x64]);
+    let (message, trace) = parse_raw_message(&proto, false).unwrap();
+    assert_eq!(message.raw_bytes(), Some(&[0x08, 0x64][..]));
+    assert!(trace.is_none());
+    assert!(!format!("{message:?}").contains("raw_bytes"));
 }

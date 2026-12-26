@@ -315,6 +315,40 @@ impl StreamDecoder<MarketDepths> for MarketDepths {
     }
 }
 
+/// A depth row that preserves protobuf decimal quantity text.
+#[cfg(feature = "async")]
+#[derive(Debug)]
+pub struct ExactMarketDepth {
+    /// The position on this side of the book.
+    pub position: i32,
+    /// 0 = insert, 1 = update, 2 = delete.
+    pub operation: i32,
+    /// 0 = ask, 1 = bid.
+    pub side: i32,
+    /// The price supplied as a protobuf double.
+    pub price: Option<f64>,
+    /// The unmodified protobuf decimal quantity, if present.
+    pub size: Option<String>,
+    /// Venue for SMART depth, MPID for direct L2 depth.
+    pub market_maker: Option<String>,
+    /// Whether the response aggregates across venues.
+    pub smart_depth: bool,
+}
+
+#[cfg(feature = "async")]
+impl StreamDecoder<ExactMarketDepth> for ExactMarketDepth {
+    const RESPONSE_MESSAGE_IDS: &[IncomingMessages] = MarketDepths::RESPONSE_MESSAGE_IDS;
+    const REQUIRES_COMPLETE_SEQUENCE: bool = true;
+
+    fn decode(_context: &DecoderContext, message: &mut ResponseMessage) -> Result<Self, Error> {
+        common::decoders::decode_exact_market_depth(message)
+    }
+
+    fn cancel_message(server_version: i32, request_id: Option<i32>, context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+        MarketDepths::cancel_message(server_version, request_id, context)
+    }
+}
+
 /// Stores depth market data description.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Default)]
@@ -388,6 +422,57 @@ impl StreamDecoder<TickTypes> for TickTypes {
 
     fn is_snapshot_end(&self) -> bool {
         matches!(self, TickTypes::SnapshotEnd)
+    }
+}
+
+/// L1 updates that preserve decimal quantity strings from the wire.
+#[cfg(feature = "async")]
+#[derive(Debug)]
+pub enum ExactTickTypes {
+    /// A price and, when provided, its corresponding quantity.
+    Price {
+        /// The price update. The wire price is a double.
+        tick: TickPrice,
+        /// The size tick type and original protobuf string.
+        size: Option<(TickType, String)>,
+    },
+    /// A standalone quantity update.
+    Size {
+        /// Type of size tick (bid size, ask size, last size, etc.).
+        tick_type: TickType,
+        /// The original protobuf string, if present.
+        size: Option<String>,
+    },
+    /// A generic update with an optional wire double.
+    Generic {
+        /// Type of generic tick.
+        tick_type: TickType,
+        /// The double value, if present.
+        value: Option<f64>,
+    },
+    /// Other market data callbacks, including the actual data type.
+    Other(TickTypes),
+}
+
+#[cfg(feature = "async")]
+impl StreamDecoder<ExactTickTypes> for ExactTickTypes {
+    const RESPONSE_MESSAGE_IDS: &[IncomingMessages] = TickTypes::RESPONSE_MESSAGE_IDS;
+
+    fn decode(context: &DecoderContext, message: &mut ResponseMessage) -> Result<Self, Error> {
+        match message.message_type() {
+            IncomingMessages::TickPrice => common::decoders::decode_exact_tick_price(message),
+            IncomingMessages::TickSize => common::decoders::decode_exact_tick_size(message),
+            IncomingMessages::TickGeneric => common::decoders::decode_exact_tick_generic(message),
+            _ => TickTypes::decode(context, message).map(Self::Other),
+        }
+    }
+
+    fn cancel_message(server_version: i32, request_id: Option<i32>, context: Option<&DecoderContext>) -> Result<Vec<u8>, Error> {
+        TickTypes::cancel_message(server_version, request_id, context)
+    }
+
+    fn is_snapshot_end(&self) -> bool {
+        matches!(self, Self::Other(TickTypes::SnapshotEnd))
     }
 }
 

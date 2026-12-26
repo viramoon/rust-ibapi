@@ -64,6 +64,10 @@ impl std::fmt::Debug for MemoryStream {
 
 #[async_trait]
 impl AsyncIo for MemoryStream {
+    async fn close(&self) {
+        MemoryStream::close(self);
+    }
+
     async fn read_message(&self) -> Result<Vec<u8>, Error> {
         loop {
             // Arm the notification BEFORE checking state, so a `notify_one`

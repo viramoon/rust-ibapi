@@ -103,9 +103,7 @@ async fn make_client() -> Client {
     let server_version = connection.server_version();
 
     let bus = Arc::new(AsyncTcpMessageBus::new(connection).expect("AsyncTcpMessageBus::new"));
-    bus.clone()
-        .process_messages(server_version, Duration::from_secs(0))
-        .expect("process_messages");
+    bus.clone().process_messages(true).expect("process_messages");
 
     Client::stubbed(bus, server_version)
 }

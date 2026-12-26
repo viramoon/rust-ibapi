@@ -578,3 +578,21 @@ mod market_data_type_tests {
         }
     }
 }
+
+#[cfg(feature = "async")]
+#[test]
+fn exact_tick_size_distinguishes_missing_zero_and_fractional_wire_values() {
+    for expected in [None, Some("0"), Some("9007199254740993.00001000")] {
+        let bytes = crate::proto::TickSize {
+            req_id: Some(23),
+            tick_type: Some(0),
+            size: expected.map(str::to_owned),
+        }
+        .encode_to_vec();
+        let message = ResponseMessage::from_protobuf(crate::messages::IncomingMessages::TickSize as i32, bytes);
+        let ExactTickTypes::Size { size, .. } = decode_exact_tick_size(&message).unwrap() else {
+            panic!("expected a size tick");
+        };
+        assert_eq!(size.as_deref(), expected);
+    }
+}

@@ -36,6 +36,9 @@ default = ["async"]
 ## `client::Client` and the blocking client moves to `client::blocking::Client`.
 async = ["dep:tokio", "dep:tokio-stream", "dep:futures", "dep:async-trait"]
 
+## In-memory Gateway replay through the asynchronous message bus.
+test-support = ["async"]
+
 ## Synchronous, blocking client backed by `crossbeam` channels. When enabled
 ## alone, the blocking API is exposed as `client::Client`; when combined with
 ## `async`, it lives at `client::blocking::Client`.

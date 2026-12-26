@@ -830,16 +830,15 @@ async fn test_reset_channels_notifies_in_flight_subscriptions() {
 }
 
 /// `ensure_shutdown` joins the running message-processing task and reports
-/// `is_connected() == false` afterwards. The handle is installed asynchronously
-/// (separate `tokio::spawn`), so we yield until it's set rather than sleeping.
+/// `is_connected() == false` afterwards.
 #[tokio::test]
 async fn test_ensure_shutdown_joins_processing_task() {
     let (_, bus) = make_bus();
-    bus.clone().process_messages(0, Duration::from_millis(0)).expect("process_messages");
+    bus.clone().process_messages(true).expect("process_messages");
     let mb: &dyn AsyncMessageBus = bus.as_ref();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-    while bus.process_task.read().await.is_none() {
+    while bus.process_task.lock().await.is_none() {
         assert!(tokio::time::Instant::now() < deadline, "process_task never installed");
         tokio::task::yield_now().await;
     }

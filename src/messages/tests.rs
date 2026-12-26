@@ -1492,3 +1492,16 @@ fn test_response_message_special_double_values() {
     let result = msg.next_double().unwrap();
     assert_eq!(result, 0.0);
 }
+
+#[test]
+fn market_data_type_routes_by_request_id_not_entitlement() {
+    for req_id in [Some(314), None] {
+        let bytes = crate::proto::MarketDataType {
+            req_id,
+            market_data_type: Some(3),
+        }
+        .encode_to_vec();
+        let message = ResponseMessage::from_protobuf(IncomingMessages::MarketDataType as i32, bytes);
+        assert_eq!(message.request_id(), req_id);
+    }
+}
