@@ -31,7 +31,7 @@ fn decode_contract_data_proto_works() {
         }),
     };
 
-    let result = decode_contract_data_proto(proto_msg).unwrap();
+    let result = decode_contract_data_proto(&proto_msg).unwrap();
     assert_eq!(result.contract.contract_id, 265598);
     assert_eq!(result.contract.symbol.to_string(), "AAPL");
     assert_eq!(result.contract.currency.to_string(), "USD");
@@ -57,7 +57,7 @@ fn decode_contract_data_proto_rejects_missing_submessages() {
         }),
         contract_details: Some(crate::proto::ContractDetails::default()),
     };
-    decode_contract_data_proto(full.clone()).expect("control frame must decode");
+    decode_contract_data_proto(&full).expect("control frame must decode");
 
     for (name, frame) in [
         (
@@ -75,7 +75,7 @@ fn decode_contract_data_proto_rejects_missing_submessages() {
             },
         ),
     ] {
-        assert_missing_field(decode_contract_data_proto(frame), name, "ContractData");
+        assert_missing_field(decode_contract_data_proto(&frame), name, "ContractData");
     }
 }
 
@@ -218,6 +218,17 @@ fn bond_frame(last_trade_date_or_contract_month: &str) -> ResponseMessage {
 }
 
 #[test]
+fn bond_zone_with_spaces_stays_whole_in_both_views() {
+    let raw = "20430504 16:00:00 GMT Standard Time";
+    let row = decode_bond_contract_details(&bond_frame(raw)).unwrap();
+    assert_eq!(row.details.time_zone_id, "GMT Standard Time");
+    assert_eq!(row.details.maturity, "20430504");
+    assert_eq!(row.details.last_trade_time, "16:00:00");
+    assert_eq!(row.details.contract.last_trade_date_or_contract_month, Expiry::from_wire(raw));
+    assert_eq!(row.last_trade, WireTime::parse(raw));
+}
+
+#[test]
 fn decode_bond_contract_details_splits_last_trade_date() {
     // Mirrors C# EDecoderUtils.SetLastTradeDate(.., isBond: true). A bond keeps the
     // contract field as sent; only maturity, last_trade_time and the zone change.
@@ -228,6 +239,7 @@ fn decode_bond_contract_details_splits_last_trade_date() {
         ("20430504 16:00 Europe/London", "20430504", "16:00", "Europe/London"),
         ("20430504-16:00", "20430504", "16:00", "US/Eastern"),
         ("20430504 16:00 GB-Eire", "20430504", "16:00", "GB-Eire"),
+        ("20430504  16:00\tGMT Standard Time", "20430504", "16:00", "GMT Standard Time"),
         ("20430504", "20430504", "", "US/Eastern"),
         ("", "", "", "US/Eastern"),
     ];
