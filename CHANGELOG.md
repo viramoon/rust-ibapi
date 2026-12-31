@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Bond contract details preserve the full time zone in a last trade date such as
-  `20430504 16:00:00 GMT Standard Time`. Previously `time_zone_id` held only `GMT`.
+  `20430504 16:00:00 GMT Standard Time`. Previously `time_zone_id` held only `GMT` (#2).
 - Dropping or cancelling the last `account_updates` subscription for an account sends an
   unsubscribe that names the account, as the reference client does. An IB Gateway managing
   several accounts ignored the unnamed cancel: no 2100, and the account's frames kept arriving.
