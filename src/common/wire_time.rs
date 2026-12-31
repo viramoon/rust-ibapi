@@ -95,16 +95,13 @@ impl WireTime {
 /// `yyyymmdd HH:MM:SS <zone>`, split at the first two spaces so a zone name with spaces stays
 /// whole.
 fn parse_zoned(text: &str) -> Option<WireTime> {
-    let mut parts = text.splitn(3, ' ');
-    let (date, time, zone) = (parts.next()?, parts.next()?, parts.next()?);
+    let (separator, _) = text.match_indices(' ').nth(1)?;
+    let clock = &text[..separator];
+    let zone = &text[separator + 1..];
     if zone.trim().is_empty() {
         return None;
     }
-    let local = PrimitiveDateTime::parse(
-        &format!("{date} {time}"),
-        format_description!("[year][month][day] [hour]:[minute]:[second]"),
-    )
-    .ok()?;
+    let local = PrimitiveDateTime::parse(clock, format_description!("[year][month][day] [hour]:[minute]:[second]")).ok()?;
     Some(WireTime::Zoned {
         local,
         zone: zone.to_string(),

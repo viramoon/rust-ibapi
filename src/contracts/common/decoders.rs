@@ -37,13 +37,13 @@ fn decode_contract_data_split(p: proto::ContractData, split: LastTradeDateSplit)
     let raw = p
         .contract
         .as_ref()
-        .and_then(|c| c.last_trade_date_or_contract_month.clone())
+        .and_then(|c| c.last_trade_date_or_contract_month.as_deref())
         .unwrap_or_default();
-    let mut details = decode_contract_data_proto(p)?;
-    split_last_trade_date(&mut details, &raw, split);
+    let mut details = decode_contract_data_proto(&p)?;
+    split_last_trade_date(&mut details, raw, split);
     Ok(ContractDetailsWithLastTrade {
         details,
-        last_trade: last_trade(&raw),
+        last_trade: last_trade(raw),
     })
 }
 
@@ -76,31 +76,32 @@ enum LastTradeDateSplit {
 /// that field, so a contract sent back carries what IB's own clients send, and
 /// its zone is dropped, as in C#; [`last_trade`] keeps it.
 fn split_last_trade_date(details: &mut ContractDetails, raw: &str, split: LastTradeDateSplit) {
-    let parts: Vec<&str> = if raw.contains(char::is_whitespace) {
-        raw.split_whitespace().collect()
+    // The zone is the entire suffix. Windows zone names can contain spaces.
+    let raw = raw.trim();
+    let (date, time, zone) = if let Some((date, rest)) = raw.split_once(char::is_whitespace) {
+        let rest = rest.trim_start();
+        match rest.split_once(char::is_whitespace) {
+            Some((time, zone)) => (date, Some(time), Some(zone.trim_start())),
+            None => (date, Some(rest), None),
+        }
     } else {
-        raw.split('-').collect()
+        let mut parts = raw.splitn(3, '-');
+        (parts.next().unwrap_or_default(), parts.next(), parts.next())
     };
-    let mut parts = parts.into_iter();
-    let (date, time, zone) = (parts.next(), parts.next(), parts.next());
     if let Some(time) = time {
         details.last_trade_time = time.to_owned();
     }
     match split {
         LastTradeDateSplit::Bond => {
-            if let Some(date) = date {
-                details.maturity = date.to_owned();
-            }
+            details.maturity = date.to_owned();
             if let Some(zone) = zone {
                 details.time_zone_id = zone.to_owned();
             }
         }
         LastTradeDateSplit::NonBond => {
-            if let Some(date) = date {
-                // Overwrites the lenient whole-string value decode_contract set
-                // (Unknown for "20261218 08:30:00 US/Central") with the date token.
-                details.contract.last_trade_date_or_contract_month = Expiry::from_wire(date);
-            }
+            // Overwrites the lenient whole-string value decode_contract set
+            // (Unknown for "20261218 08:30:00 US/Central") with the date token.
+            details.contract.last_trade_date_or_contract_month = Expiry::from_wire(date);
         }
     }
 }
@@ -113,7 +114,7 @@ pub(in crate::contracts) fn decode_option_chain(message: &ResponseMessage) -> Re
 
 use crate::contracts::PriceIncrement;
 
-pub(crate) fn decode_contract_data_proto(p: crate::proto::ContractData) -> Result<ContractDetails, Error> {
+pub(crate) fn decode_contract_data_proto(p: &crate::proto::ContractData) -> Result<ContractDetails, Error> {
     let proto_contract = crate::proto::decoders::required(p.contract.as_ref(), "contract", "ContractData")?;
     let proto_details = crate::proto::decoders::required(p.contract_details.as_ref(), "contract_details", "ContractData")?;
     decode_contract_and_details(proto_contract, proto_details)
